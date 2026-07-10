@@ -1,0 +1,26 @@
+﻿name: Feature request
+description: Suggest an improvement or a new datapack feature
+labels: ["kind:feature","status:needs-triage"]
+body:
+  - type: input
+    id: datapack
+    attributes:
+      label: Datapack
+      description: Target datapack repository
+      placeholder: datapack-furnicraft
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Explain the feature and use case
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional alternatives or workarounds
+    validations:
+      required: false
