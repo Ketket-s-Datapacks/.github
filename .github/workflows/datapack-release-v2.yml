@@ -1,0 +1,225 @@
+name: Datapack release
+
+on:
+  workflow_call:
+    inputs:
+      zip_prefix:
+        type: string
+        required: true
+    secrets:
+      MODRINTH_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: datapack-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Build datapack ZIP
+        shell: python
+        env:
+          ZIP_PREFIX: ${{ inputs.zip_prefix }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+          game_versions = {
+              48: ("1.21", "1.21.1"),
+              57: ("1.21.2", "1.21.3"),
+              61: ("1.21.4",),
+              71: ("1.21.5",),
+              80: ("1.21.6",),
+              81: ("1.21.7", "1.21.8"),
+              88: ("1.21.9", "1.21.10"),
+              94: ("1.21.11",),
+              101: ("26.1", "26.1.1", "26.1.2"),
+              107: ("26.2",),
+              121: ("26.3",),
+          }
+
+          def major(value):
+              return value[0] if isinstance(value, list) else value
+
+          raw_paths = subprocess.check_output(
+              ["git", "ls-files", "-z", "--", "LICENSE", "pack.mcmeta", "pack.png", "data"]
+          )
+          paths = [Path(name) for name in sorted(raw_paths.decode().split("\0")) if name]
+          if Path("pack.mcmeta") not in paths or any(p.is_symlink() or not p.is_file() for p in paths):
+              raise SystemExit("Expected regular datapack files including pack.mcmeta.")
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          prefix = os.environ["ZIP_PREFIX"]
+          if not re.fullmatch(r"v\d+(?:\.\d+)+", tag) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", prefix):
+              raise SystemExit("Expected a numeric v-prefixed release tag and a valid ZIP prefix.")
+
+          releases = set()
+          for load in paths:
+              if len(load.parts) != 4 or load.name != "load.mcfunction" or load.parts[2] != "function":
+                  continue
+              for line in load.read_text(encoding="utf-8-sig").splitlines():
+                  if not line.startswith("tellraw "):
+                      continue
+                  title = re.search(r'"text"\s*:\s*"([^"]+?) v(\d+(?:\.\d+)+)"', line)
+                  slug = re.search(r"https://modrinth\.com/(?:datapack|project)/([a-z0-9-]+)", line)
+                  if title and slug:
+                      releases.add((title[1], title[2], slug[1]))
+          if len(releases) != 1:
+              raise SystemExit("Expected one version announcement with a Modrinth project URL.")
+          name, version, slug = releases.pop()
+          if tag != f"v{version}":
+              raise SystemExit(f"Tag {tag} does not match the datapack version v{version}.")
+
+          pack = json.loads(Path("pack.mcmeta").read_text(encoding="utf-8-sig"))["pack"]
+          first = major(pack.get("min_format", pack.get("pack_format")))
+          last = major(pack.get("max_format", pack.get("pack_format")))
+          if first not in game_versions or last not in game_versions or first > last:
+              raise SystemExit(f"Unsupported datapack format range {first} to {last}.")
+          supported = [game for fmt, games in game_versions.items() if first <= fmt <= last for game in games]
+
+          output = Path(os.environ["RUNNER_TEMP"]) / "datapack-release"
+          output.mkdir(parents=True, exist_ok=True)
+          archive = output / f"{prefix}-{tag}.zip"
+          with ZipFile(archive, "w") as zip_file:
+              for path in paths:
+                  entry = ZipInfo(path.as_posix())
+                  entry.create_system = 3
+                  entry.external_attr = 0o100644 << 16
+                  zip_file.writestr(entry, path.read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=9)
+          contents = archive.read_bytes()
+          metadata = {
+              "tag": tag,
+              "version": version,
+              "name": f"{name} {tag}",
+              "slug": slug,
+              "game_versions": supported,
+              "file": archive.name,
+              "sha256": hashlib.sha256(contents).hexdigest(),
+              "sha512": hashlib.sha512(contents).hexdigest(),
+          }
+          (output / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+          print(f"Built {archive.name} for Minecraft {', '.join(supported)}.")
+
+      - name: Publish GitHub release
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          output = Path(os.environ["RUNNER_TEMP"]) / "datapack-release"
+          metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = metadata["tag"]
+          asset = output / metadata["file"]
+
+          def release():
+              return subprocess.run(
+                  ["gh", "api", f"repos/{repo}/releases/tags/{tag}"], text=True, capture_output=True
+              )
+
+          existing = release()
+          if existing.returncode:
+              if "HTTP 404" not in existing.stderr:
+                  raise SystemExit(existing.stderr)
+              subprocess.run(
+                  ["gh", "release", "create", tag, str(asset), "--repo", repo, "--verify-tag",
+                   "--title", metadata["name"], "--generate-notes"],
+                  check=True,
+              )
+          else:
+              current = json.loads(existing.stdout)
+              if current["draft"] or current["prerelease"]:
+                  raise SystemExit(f"Existing GitHub release {tag} is a draft or prerelease.")
+              if not any(file["name"] == asset.name for file in current["assets"]):
+                  subprocess.run(["gh", "release", "upload", tag, str(asset), "--repo", repo], check=True)
+
+          verified = release()
+          verified.check_returncode()
+          published = json.loads(verified.stdout)
+          digest = "sha256:" + metadata["sha256"]
+          if not any(file["name"] == asset.name and file.get("digest") == digest for file in published["assets"]):
+              raise SystemExit(f"GitHub asset {asset.name} differs from the built ZIP.")
+          print(published["html_url"])
+
+      - name: Publish datapack on Modrinth
+        shell: python
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          from uuid import uuid4
+
+          token = os.environ.get("MODRINTH_TOKEN")
+          if not token:
+              print("::notice::Set the MODRINTH_TOKEN Actions secret to enable Modrinth publishing.")
+              raise SystemExit(0)
+
+          output = Path(os.environ["RUNNER_TEMP"]) / "datapack-release"
+          metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+          headers = {"Authorization": token, "User-Agent": os.environ["GITHUB_REPOSITORY"]}
+
+          def request(path, body=None, content_type=None):
+              request_headers = dict(headers)
+              if content_type:
+                  request_headers["Content-Type"] = content_type
+              try:
+                  with urlopen(Request(f"https://api.modrinth.com/v2/{path}", body, request_headers), timeout=30) as result:
+                      return json.load(result)
+              except HTTPError as error:
+                  raise SystemExit(f"Modrinth {path} returned HTTP {error.code}.") from None
+
+          project = request(f"project/{metadata['slug']}")
+          versions = request(f"project/{project['id']}/version")
+          matches = [v for v in versions if v["version_number"] == metadata["version"] and v["loaders"] == ["datapack"]]
+
+          def verify(version):
+              if (version["status"] != "listed"
+                  or set(version["game_versions"]) != set(metadata["game_versions"])
+                  or not any(file["primary"] and file["hashes"]["sha512"] == metadata["sha512"]
+                             for file in version["files"])):
+                  raise SystemExit(f"Modrinth version {metadata['version']} differs from the built release.")
+              print(f"https://modrinth.com/project/{metadata['slug']}/version/{version['id']}")
+
+          if len(matches) > 1:
+              raise SystemExit("More than one matching Modrinth datapack version exists.")
+          if matches:
+              verify(matches[0])
+              raise SystemExit(0)
+
+          payload = {
+              "project_id": project["id"], "version_number": metadata["version"],
+              "name": metadata["name"], "changelog": f"Automated release from GitHub tag {metadata['tag']}.",
+              "version_type": "release", "loaders": ["datapack"], "game_versions": metadata["game_versions"],
+              "file_parts": ["file"], "primary_file": "file", "featured": False, "status": "listed",
+          }
+          boundary = uuid4().hex
+          asset = output / metadata["file"]
+          body = (
+              f'--{boundary}\r\nContent-Disposition: form-data; name="data"\r\n'
+              f'Content-Type: application/json\r\n\r\n{json.dumps(payload)}\r\n'
+              f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{asset.name}"\r\n'
+              'Content-Type: application/zip\r\n\r\n'
+          ).encode() + asset.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+          verify(request("version", body, f"multipart/form-data; boundary={boundary}"))
